@@ -614,6 +614,69 @@ def test_a_leftover_of_either_kind_is_swept_before_a_download(tmp_path):
     assert kept.exists()
 
 
+def test_parallel_downloads_wait_for_the_first_staging_cleanup(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from unittest.mock import MagicMock
+
+    from tg_export import media as media_module
+
+    chat_dir = tmp_path / "chat"
+    leftover = chat_dir / "photos" / ".tg-export-staging-abandoned"
+    leftover.mkdir(parents=True)
+    (leftover / "old.jpg").write_bytes(b"old")
+    downloader = _downloader(MagicMock(), tmp_path)
+
+    cleanup_started = Event()
+    allow_cleanup = Event()
+    second_arrived = Event()
+    second_staged = Event()
+    cleaned = []
+    clean_staging_in = media_module.clean_staging_in
+    clean_stale_staging = downloader._clean_stale_staging
+
+    def pause_cleanup(target_dir):
+        cleaned.append(target_dir)
+        if target_dir == chat_dir / "photos":
+            cleanup_started.set()
+            assert allow_cleanup.wait(5)
+        clean_staging_in(target_dir)
+
+    def observe_cleanup(target_dir):
+        second_arrived.set()
+        clean_stale_staging(target_dir)
+
+    def stage_photo(photo, staged):
+        target, staging, _ = downloader._prepare_target(photo, chat_dir)
+        downloaded = staging / photo.file.name
+        downloaded.write_bytes(photo.file.name.encode())
+        staged.set()
+        return downloaded, target
+
+    monkeypatch.setattr(media_module, "clean_staging_in", pause_cleanup)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(stage_photo, _photo(file_id=1, name="first.jpg"), Event())
+        try:
+            assert cleanup_started.wait(5)
+            monkeypatch.setattr(downloader, "_clean_stale_staging", observe_cleanup)
+            second = pool.submit(stage_photo, _photo(file_id=2, name="second.jpg"), second_staged)
+            assert second_arrived.wait(5)
+            assert not second_staged.wait(0.3), "вторая загрузка опередила очистку"
+            other_chat = tmp_path / "other"
+            _, other_staging, _ = downloader._prepare_target(_photo(file_id=3), other_chat)
+            other_staging.rmdir()
+        finally:
+            allow_cleanup.set()
+
+        for future, name in ((first, "first.jpg"), (second, "second.jpg")):
+            downloaded, target = future.result(timeout=5)
+            final = downloader._move_into_place(downloaded, target)
+            assert final.read_bytes() == name.encode()
+
+    assert not leftover.exists()
+    assert cleaned == [chat_dir / "photos", other_chat / "photos"]
+
+
 def test_a_leftover_of_either_kind_is_swept_from_the_whole_tree(tmp_path):
     """Уборка по дереву экспорта знает те же префиксы, что и уборка одного каталога."""
     from tg_export.media import clean_staging

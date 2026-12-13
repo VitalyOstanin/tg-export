@@ -554,9 +554,10 @@ class MediaDownloader:
         # once no coroutine holds or waits on it. Without this the dict grows
         # monotonically for the whole export (one Lock per unique file_id).
         self._file_id_lock_users: dict[int, int] = {}
-        # Target directories whose leftover staging dirs were already removed.
-        # Anything found on the first visit within this process belongs to a
-        # previous run that was killed mid-download.
+        # Only the first download in a media directory sweeps old staging.
+        # The registry lock protects the records of pending and completed sweeps.
+        self._staging_lock = threading.Lock()
+        self._staging_sweeps: dict[Path, threading.Lock] = {}
         self._staging_cleaned: set[Path] = set()
         # Monotonic deadline until which free space is taken on trust.
         self._space_ok_until: float = 0.0
@@ -730,10 +731,20 @@ class MediaDownloader:
 
     def _clean_stale_staging(self, target_dir: Path) -> None:
         """Drop staging directories left by a run that was killed mid-download."""
-        if target_dir in self._staging_cleaned:
-            return
-        self._staging_cleaned.add(target_dir)
-        clean_staging_in(target_dir)
+        with self._staging_lock:
+            if target_dir in self._staging_cleaned:
+                return
+            sweep = self._staging_sweeps.setdefault(target_dir, threading.Lock())
+
+        # Wait only for this directory. The sweep may scan many existing files.
+        with sweep:
+            with self._staging_lock:
+                if target_dir in self._staging_cleaned:
+                    return
+            clean_staging_in(target_dir)
+            with self._staging_lock:
+                self._staging_cleaned.add(target_dir)
+                del self._staging_sweeps[target_dir]
 
     def _move_into_place(self, downloaded: Path, target_dir: Path) -> Path:
         """Move a finished download out of its staging directory.
