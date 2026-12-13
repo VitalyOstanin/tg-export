@@ -177,6 +177,7 @@ class Config:
     type_rules: dict[str, TypeRule] = field(default_factory=dict)
     chats: list[ChatRule] = field(default_factory=list)
     unmatched_action: str = "skip"
+    exclude_media_filenames: tuple[str, ...] = ()
 
     def max_media_file_size(self) -> int:
         """Largest media limit any exportable chat can ask for, in bytes.
@@ -516,6 +517,7 @@ _OUTPUT_FORMATS = {"html"}
 _KNOWN_TOP_LEVEL_KEYS = {
     "output",
     "defaults",
+    "exclude_media_filenames",
     *GLOBAL_DATA_SECTIONS,
     "left_channels",
     "archived",
@@ -643,6 +645,12 @@ def load_config(path: Path) -> Config:
     output = _parse_output_section(raw)
     defaults = _parse_defaults_section(raw)
 
+    excluded = raw.get("exclude_media_filenames", [])
+    if not isinstance(excluded, list) or any(
+        not isinstance(pattern, str) or not pattern.strip() for pattern in excluded
+    ):
+        raise ConfigError("exclude_media_filenames must be a list of non-empty glob patterns")
+
     # Import existing
     import_existing = [_parse_import_entry(entry) for entry in raw.get("import_existing", [])]
 
@@ -689,4 +697,5 @@ def load_config(path: Path) -> Config:
         type_rules=type_rules,
         chats=chats,
         unmatched_action=unmatched_action,
+        exclude_media_filenames=tuple(excluded),
     )

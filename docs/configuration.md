@@ -11,6 +11,7 @@
 - [Per-account конфиг](#per-account-конфиг)
   - [output](#output)
   - [defaults](#defaults)
+  - [exclude_media_filenames](#exclude_media_filenames)
   - [type_rules](#type_rules)
   - [folders](#folders)
   - [chats](#chats)
@@ -182,6 +183,18 @@ defaults:
 | `date_from` | дата | `null` | Экспорт сообщений начиная с этой даты |
 | `date_to` | дата | `null` | Экспорт сообщений до этой даты |
 | `export_service_messages` | bool | `true` | Экспортировать системные сообщения |
+
+### exclude_media_filenames
+
+Список glob-масок исходных имён файлов Telegram. По умолчанию список пуст. Сравнение учитывает регистр.
+
+```yaml
+exclude_media_filenames: ["backup-*", "*.tmp"]
+```
+
+Исключения действуют во всех чатах независимо от настроек `media` для чата, папки или типа чата.
+Экспорт сохраняет сообщения, а совпавшие вложения пропускает до скачивания или копирования.
+При восстановлении через `verify` совпавшие файлы также пропускаются. Уже сохранённые файлы остаются на диске.
 
 ### type_rules
 
@@ -489,6 +502,9 @@ defaults:
   date_from: null
   date_to: null
   export_service_messages: true
+
+# Маски исходных имён файлов, которые нужно пропускать во всех чатах.
+# exclude_media_filenames: ["backup-*"]
 
 # Общие данные аккаунта: профиль, контакты, сессии, аватары, истории, музыка.
 personal_info: true

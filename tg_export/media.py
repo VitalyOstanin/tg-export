@@ -21,6 +21,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
+from fnmatch import fnmatchcase
 from pathlib import Path
 from urllib.parse import quote
 
@@ -162,6 +163,7 @@ class DownloadStatus(StrEnum):
     reused_tdesktop = "reused_tdesktop"
     reused_sibling = "reused_sibling"
     skipped_by_type = "skipped_by_type"
+    skipped_by_name = "skipped_by_name"
     skipped_by_size = "skipped_by_size"
     no_file = "no_file"
 
@@ -170,10 +172,19 @@ def media_subdir(media_type: MediaType) -> str:
     return MEDIA_SUBDIRS.get(media_type, "files")
 
 
-def check_skip_reason(media: Media, config: MediaConfig) -> DownloadStatus | None:
+def matches_filename(name: str | None, patterns: tuple[str, ...]) -> bool:
+    """Match the original Telegram filename against account-wide glob patterns."""
+    return name is not None and any(fnmatchcase(name, pattern) for pattern in patterns)
+
+
+def check_skip_reason(
+    media: Media, config: MediaConfig, *, exclude_filenames: tuple[str, ...] = ()
+) -> DownloadStatus | None:
     """Return skip reason or None if file should be downloaded."""
     if media.file is None:
         return DownloadStatus.no_file
+    if matches_filename(media.file.name, exclude_filenames):
+        return DownloadStatus.skipped_by_name
     if media.type.value not in config.types and "all" not in config.types:
         return DownloadStatus.skipped_by_type
     if media.file.size > config.max_file_size_bytes:
@@ -529,10 +540,13 @@ class MediaDownloader:
         min_free_bytes: int,
         tdesktop_indexes: list[TdesktopIndex] | None = None,
         sibling_db_paths: list[Path] | None = None,
+        *,
+        exclude_filenames: tuple[str, ...] = (),
     ) -> None:
         self.api = api
         self.state = state
         self.config = config
+        self.exclude_filenames = exclude_filenames
         self.min_free_bytes = min_free_bytes
         self.semaphore = asyncio.Semaphore(config.concurrent_downloads)
         self.tdesktop_indexes = tdesktop_indexes or []
@@ -617,7 +631,7 @@ class MediaDownloader:
         apply.
         """
         config = media_config or self.config
-        skip = check_skip_reason(media, config)
+        skip = check_skip_reason(media, config, exclude_filenames=self.exclude_filenames)
         if skip:
             # Why: previously skipped files left no DB trace, so verify/count
             # could not distinguish "intentionally skipped" from "missing".

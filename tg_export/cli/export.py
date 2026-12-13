@@ -198,6 +198,7 @@ def _account_settings(config_path: Path) -> dict:
             "date_from": defaults.date_from,
             "date_to": defaults.date_to,
         },
+        "exclude_media_filenames": list(cfg.exclude_media_filenames),
         **{name: getattr(cfg, name) for name in GLOBAL_DATA_SECTIONS},
         "type_rules": {key: _rule_payload(rule) for key, rule in cfg.type_rules.items()},
         "folders": {
@@ -345,6 +346,7 @@ def _show_account_config(config_path) -> None:
     if defaults.date_from or defaults.date_to:
         click.echo(f"    defaults.date_range: {_date_range(defaults.date_from, defaults.date_to)}")
 
+    click.echo(f"    exclude_media_filenames: {list(cfg.exclude_media_filenames)}")
     click.echo(f"    global data: {_global_data_summary(cfg)}")
 
     if cfg.type_rules:
@@ -673,6 +675,7 @@ def _build_downloader(api, state, cfg, output_base: Path, min_free_bytes: int) -
         min_free_bytes=min_free_bytes,
         tdesktop_indexes=tdesktop_indexes,
         sibling_db_paths=sibling_dbs,
+        exclude_filenames=cfg.exclude_media_filenames,
     )
 
 
@@ -708,6 +711,7 @@ async def _print_export_summary(
         ("Reused from sibling", stats.files_reused_sibling),
         ("Skipped by size", stats.files_skipped_by_size),
         ("Skipped by type", stats.files_skipped_by_type),
+        ("Skipped by filename", stats.files_skipped_by_name),
     ):
         if value:
             common.diag(f"  {label}: {value}", essential=True)
@@ -1229,16 +1233,20 @@ async def _verify_files(account, config_override, output_override) -> int:
                 f"expected: {f['expected_size']}, actual: {f['actual_size']}"
             )
 
-        # The config is read again here for one number: how many downloads may
-        # run at once. `opened_state` drops it, and the alternative -- one file
-        # at a time -- leaves the network idle for a whole round-trip per file.
+        # `opened_state` drops the config. Repairs need both download
+        # concurrency and the account-wide filename exclusions.
         _, cfg, _ = common.resolve_output(account, config_override, output_override)
 
         async with common.connected_api(account) as (api, account):
             await asyncio.to_thread(clean_staging, output_base)
             redownloaded = 0
+            excluded = 0
             outcomes = await redownload_broken_files(
-                api, state, broken, concurrency=cfg.defaults.media.concurrent_downloads
+                api,
+                state,
+                broken,
+                concurrency=cfg.defaults.media.concurrent_downloads,
+                exclude_filenames=cfg.exclude_media_filenames,
             )
             for outcome in outcomes:
                 entry = outcome.entry
@@ -1248,6 +1256,9 @@ async def _verify_files(account, config_override, output_override) -> int:
                     common.error(f"  [skip] msg {entry['msg_id']}: not found or no media")
                 elif outcome.result is RedownloadResult.nothing_downloaded:
                     common.error(f"  [fail] {entry['local_path']}")
+                elif outcome.result is RedownloadResult.excluded:
+                    excluded += 1
+                    common.diag(f"  [skip] {entry['local_path']}: excluded by filename")
                 elif outcome.result is RedownloadResult.replaced:
                     redownloaded += 1
                     common.diag(f"  [ok] {outcome.path}")
@@ -1257,6 +1268,6 @@ async def _verify_files(account, config_override, output_override) -> int:
                     common.error(f"  [fail] {entry['local_path']}: unhandled outcome {outcome.result!r}")
 
             common.diag(f"\nRe-downloaded: {redownloaded}/{len(broken)}", essential=True)
-            if redownloaded < len(broken):
+            if redownloaded + excluded < len(broken):
                 return EXIT_FAILURE
             return EXIT_OK

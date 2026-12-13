@@ -561,6 +561,11 @@ async def test_the_verify_command_fails_when_a_file_stays_broken(tmp_path, monke
 
     assert await cli_export._verify_files("acc", None, None) == EXIT_OK
 
+    excluded = RedownloadOutcome(_entry(broken), result=RedownloadResult.excluded)
+    monkeypatch.setattr("tg_export.cli.export.redownload_broken_files", AsyncMock(return_value=[excluded]))
+
+    assert await cli_export._verify_files("acc", None, None) == EXIT_OK
+
 
 @pytest.mark.asyncio
 async def test_a_message_answered_under_another_id_is_not_attached_to_the_record(tmp_path):
@@ -702,3 +707,26 @@ async def test_files_the_stopped_pass_never_touched_are_not_errors(tmp_path, mon
     await exporter._verify_files(stats)
 
     assert not stats.errors, stats.errors
+
+
+@pytest.mark.asyncio
+async def test_repair_skips_excluded_original_filename(tmp_path):
+    from tg_export.verify import RedownloadResult, redownload_broken_files
+
+    existing = tmp_path / "renamed.jpg"
+    existing.write_bytes(b"partial")
+    message = MagicMock(id=200, media=object())
+    message.file.name = "backup-001.jpg"
+    api = MagicMock(download_media=AsyncMock())
+    api.client.get_messages = AsyncMock(return_value=[message])
+    state = AsyncMock()
+
+    outcomes = await redownload_broken_files(
+        api, state, [_entry(existing)], concurrency=1, exclude_filenames=("backup-*",)
+    )
+
+    assert len(outcomes) == 1
+    assert outcomes[0].result is RedownloadResult.excluded
+    assert existing.read_bytes() == b"partial"
+    api.download_media.assert_not_awaited()
+    state.register_file.assert_not_awaited()

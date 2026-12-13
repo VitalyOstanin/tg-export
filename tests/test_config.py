@@ -769,3 +769,11 @@ def test_export_service_messages_written_as_a_string_is_refused():
 
     with _pytest.raises(ConfigError, match="export_service_messages"):
         _parse_defaults_section({"defaults": {"export_service_messages": "false"}})
+
+
+@pytest.mark.parametrize("value", ['"backup-*"', "[null]", '[" "]', "null"])
+def test_exclude_media_filenames_rejects_invalid_values(tmp_path, value):
+    path = tmp_path / "account.yaml"
+    path.write_text(f"exclude_media_filenames: {value}\n")
+    with pytest.raises(ConfigError, match="exclude_media_filenames"):
+        load_config(path)

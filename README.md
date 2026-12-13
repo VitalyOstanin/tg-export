@@ -178,6 +178,9 @@ defaults:
     max_file_size: 100MB
     concurrent_downloads: 3
 
+# Исключить медиа по имени файла во всех чатах аккаунта
+exclude_media_filenames: ["backup-*"]
+
 # Импорт файлов из существующего экспорта tdesktop
 import_existing:
   - path: ~/Downloads/Telegram Desktop/DataExport
@@ -213,6 +216,11 @@ chats:
 unmatched:
   action: skip    # skip | export_with_defaults
 ```
+
+`exclude_media_filenames` принимает список glob-масок (`*`, `?`, `[abc]`).
+Маски сравниваются с исходным именем файла в Telegram с учётом регистра.
+Исключение действует при экспорте и восстановлении файлов через `verify`, включая чаты со своими настройками `media`.
+Сообщения экспортируются, а ранее скачанные файлы остаются на диске.
 
 ### 6. Запустить экспорт
 

@@ -733,3 +733,55 @@ async def test_without_a_chat_rule_the_defaults_still_apply(tmp_path):
 
     assert path is None
     assert status == "skipped_by_type", status
+
+
+@pytest.mark.parametrize(
+    ("name", "excluded"),
+    [("backup-001.jpg", True), ("my-backup-001.jpg", False), ("Backup-001.jpg", False), (None, False)],
+)
+def test_filename_mask_matches_the_whole_original_name(name, excluded):
+    from tg_export.media import DownloadStatus
+
+    config = MediaConfig(types=["all"], max_file_size_bytes=1000)
+    status = check_skip_reason(_photo(name=name), config, exclude_filenames=("backup-*",))
+    assert status == (DownloadStatus.skipped_by_name if excluded else None)
+
+
+@pytest.mark.asyncio
+async def test_account_mask_applies_with_chat_media_override(tmp_path):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from tg_export.cli.export import _build_downloader
+    from tg_export.config import load_config
+    from tg_export.media import DownloadStatus
+    from tg_export.state import ExportState
+
+    config_path = tmp_path / "account.yaml"
+    config_path.write_text(
+        "exclude_media_filenames: ['backup-*']\nchats:\n  - id: 1\n    media:\n      types: [all]\n"
+    )
+    config = load_config(config_path)
+    chat_config = config.resolve_chat_config(1, "Example", None)
+    assert chat_config is not None
+    api = MagicMock(download_media=AsyncMock())
+    output = tmp_path / "output"
+    async with ExportState(tmp_path / "state.db") as state:
+        downloader = _build_downloader(api, state, config, output, 0)
+        result = await downloader.download(
+            MagicMock(id=42), _photo(name="backup-001.jpg"), output / "chat", 1, chat_config.media
+        )
+        assert result == (None, DownloadStatus.skipped_by_name)
+        entry = await state.get_file(file_id=1, chat_id=1)
+        assert entry is not None and entry["status"] == DownloadStatus.skipped_by_name
+        assert not await state.get_files_to_verify()
+
+        previous_path = output / "chat" / "photos" / "backup-002.jpg"
+        await state.register_file(2, 1, 41, 4, 4, str(previous_path))
+        result = await downloader.download(
+            MagicMock(id=42), _photo(file_id=2, name="backup-002.jpg"), output / "chat", 1, chat_config.media
+        )
+        assert result == (None, DownloadStatus.skipped_by_name)
+        assert str(previous_path) in await state.get_known_paths(1)
+
+    api.download_media.assert_not_awaited()
+    assert not output.exists()

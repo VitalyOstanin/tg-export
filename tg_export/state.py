@@ -819,6 +819,8 @@ class ExportState:
         status: FileStatus | str,
     ) -> None:
         now = _now()
+        # A filename exclusion must preserve any previously registered path.
+        # Orphan cleanup relies on that path to keep the existing file.
         await self.db.execute(
             """INSERT INTO files
                    (file_id, chat_id, msg_id, expected_size, actual_size,
@@ -826,8 +828,19 @@ class ExportState:
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(file_id, chat_id) DO UPDATE SET
                    actual_size=excluded.actual_size, local_path=excluded.local_path,
-                   status=excluded.status, downloaded_at=excluded.downloaded_at""",
-            (file_id, chat_id, msg_id, expected_size, actual_size, local_path, status, now),
+                   status=excluded.status, downloaded_at=excluded.downloaded_at
+               WHERE excluded.status != ?""",
+            (
+                file_id,
+                chat_id,
+                msg_id,
+                expected_size,
+                actual_size,
+                local_path,
+                status,
+                now,
+                FileStatus.skipped_by_name,
+            ),
         )
         # Why: kill -9 between download and the next batch-commit otherwise leaves
         # the file on disk but unregistered in DB; _cleanup_orphaned_files removes

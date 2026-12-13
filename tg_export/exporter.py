@@ -175,6 +175,7 @@ class ChatCounters:
     files_reused_sibling: int = 0
     files_skipped_by_size: int = 0
     files_skipped_by_type: int = 0
+    files_skipped_by_name: int = 0
     data_size: int = 0
 
 
@@ -224,6 +225,7 @@ class ExportStats:
     files_reused_sibling: int = 0  # reused from sibling account
     files_skipped_by_size: int = 0  # exceeded max_file_size
     files_skipped_by_type: int = 0  # media type not in config
+    files_skipped_by_name: int = 0  # filename matches an exclusion pattern
     data_size: int = 0  # bytes downloaded
     errors: list[str] = field(default_factory=list)
     # What the current chat started from; replaced whole, never edited in place.
@@ -652,6 +654,8 @@ class StatusView:
             skipped.append(f"[yellow]{stats.files_skipped_by_size}[/] by_size")
         if stats.files_skipped_by_type:
             skipped.append(f"[yellow]{stats.files_skipped_by_type}[/] by_type")
+        if stats.files_skipped_by_name:
+            skipped.append(f"[yellow]{stats.files_skipped_by_name}[/] by_name")
         if skipped:
             parts.append(f"skipped: {', '.join(skipped)}")
         return " | ".join(parts)
@@ -1552,6 +1556,7 @@ class Exporter:
         DownloadStatus.reused_sibling: ("files_reused_sibling", True),
         DownloadStatus.skipped_by_size: ("files_skipped_by_size", False),
         DownloadStatus.skipped_by_type: ("files_skipped_by_type", False),
+        DownloadStatus.skipped_by_name: ("files_skipped_by_name", False),
         # no_file means there was nothing to download -- no counter of its own.
         DownloadStatus.no_file: ("", False),
     }
@@ -1933,12 +1938,14 @@ class Exporter:
         errors_before = len(stats.errors)
         redownloaded = 0
         untouched = 0
+        excluded = 0
         outcomes = await redownload_broken_files(
             self.api,
             self.state,
             broken,
             concurrency=self.config.defaults.media.concurrent_downloads,
             should_stop=lambda: self._shutdown,
+            exclude_filenames=self.config.exclude_media_filenames,
         )
         for outcome in outcomes:
             local_path = Path(outcome.entry["local_path"])
@@ -1953,6 +1960,8 @@ class Exporter:
                 stats.errors.append(f"Re-download failed: {local_path}")
             elif outcome.result is RedownloadResult.replaced:
                 redownloaded += 1
+            elif outcome.result is RedownloadResult.excluded:
+                excluded += 1
             elif outcome.result is None:
                 # The pass stopped before this file was reached -- Ctrl+C is
                 # what does it. The file stays broken, but nothing was
@@ -1968,6 +1977,8 @@ class Exporter:
 
         if redownloaded:
             self._status_print(f"[green]Re-downloaded {redownloaded}/{len(broken)} files[/]")
+        if excluded:
+            self._status_print(f"[yellow]Skipped {excluded} files by filename[/]")
         if untouched:
             self._status_print(f"[yellow]{untouched} files left unchecked -- the pass was stopped[/]")
         # Only the failures of this pass: the shared list already holds the

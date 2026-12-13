@@ -911,12 +911,12 @@ def test_file_statuses_are_spelled_by_the_enum_not_as_free_strings():
 
 
 def test_the_two_status_vocabularies_agree_where_they_overlap():
-    """Пропуск по размеру и по типу -- и исход загрузки, и значение в базе."""
+    """Причина пропуска сохраняется и как исход загрузки, и как значение в базе."""
     from tg_export.media import DownloadStatus
     from tg_export.models import FileStatus
 
     shared = {status.name for status in FileStatus} & {status.name for status in DownloadStatus}
-    assert shared == {"skipped_by_size", "skipped_by_type"}, shared
+    assert shared == {"skipped_by_size", "skipped_by_type", "skipped_by_name"}, shared
     for name in shared:
         assert FileStatus[name].value == DownloadStatus[name].value, name
 

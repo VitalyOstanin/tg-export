@@ -21,7 +21,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from tg_export.media import STAGING_PREFIX, TargetRegistry, download_with_retries
+from tg_export.media import STAGING_PREFIX, TargetRegistry, download_with_retries, matches_filename
 from tg_export.models import FileStatus
 
 logger = logging.getLogger(__name__)
@@ -38,10 +38,17 @@ class RedownloadResult(StrEnum):
     replaced = "replaced"
     no_media = "no_media"
     nothing_downloaded = "nothing_downloaded"
+    excluded = "excluded"
 
 
 async def redownload_broken_file(
-    api, state, entry: dict[str, Any], *, tl_msg: Any | None = None, targets: TargetRegistry | None = None
+    api,
+    state,
+    entry: dict[str, Any],
+    *,
+    tl_msg: Any | None = None,
+    targets: TargetRegistry | None = None,
+    exclude_filenames: tuple[str, ...] = (),
 ) -> tuple[RedownloadResult, Path | None]:
     """Re-download one broken file, replacing it only after the download succeeded.
 
@@ -73,6 +80,10 @@ async def redownload_broken_file(
         tl_msg = one_message(await api.client.get_messages(chat_id, ids=msg_id))
     if tl_msg is None or tl_msg.media is None:
         return RedownloadResult.no_media, None
+    if exclude_filenames and matches_filename(
+        getattr(getattr(tl_msg, "file", None), "name", None), exclude_filenames
+    ):
+        return RedownloadResult.excluded, None
 
     if targets is None:
         targets = TargetRegistry()
@@ -176,7 +187,7 @@ class RedownloadOutcome:
 
 
 async def redownload_broken_files(
-    api, state, entries, *, concurrency: int, should_stop=None
+    api, state, entries, *, concurrency: int, should_stop=None, exclude_filenames: tuple[str, ...] = ()
 ) -> list[RedownloadOutcome]:
     """Re-download every broken file, in the order they were given.
 
@@ -201,7 +212,7 @@ async def redownload_broken_files(
         async with semaphore:
             try:
                 result, final_path = await redownload_broken_file(
-                    api, state, entry, tl_msg=tl_msg, targets=targets
+                    api, state, entry, tl_msg=tl_msg, targets=targets, exclude_filenames=exclude_filenames
                 )
             except Exception as e:  # reported per file by the caller
                 return RedownloadOutcome(entry, error=e)
