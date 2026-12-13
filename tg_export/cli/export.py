@@ -11,6 +11,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from tg_export.exporter import ExportStats
     from tg_export.media import MediaDownloader
     from tg_export.models import Chat
 
@@ -18,7 +21,9 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import shutil
+import stat
 import subprocess
 from collections import defaultdict
 from pathlib import Path
@@ -42,7 +47,7 @@ from tg_export.errors import (
 )
 from tg_export.format import format_size
 from tg_export.media import clean_staging
-from tg_export.privacy import ensure_private_dir, write_private_text
+from tg_export.privacy import PRIVATE_FILE_MODE, ensure_private_dir, write_private_text
 from tg_export.verify import RedownloadResult, redownload_broken_files
 
 logger = logging.getLogger(__name__)
@@ -775,6 +780,47 @@ def _export_destination(account, config_override, output_override) -> tuple[str,
     return account, cfg, output_base, output_base / STATE_DB_NAME
 
 
+def _open_export_log(path: str, flags: int) -> int:
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags, PRIVATE_FILE_MODE)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"Export log is not a regular file: {path}")
+        if info.st_nlink != 1:
+            raise OSError(f"Export log must have exactly one hard link: {path}")
+        if stat.S_IMODE(info.st_mode) != PRIVATE_FILE_MODE:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, PRIVATE_FILE_MODE)
+            else:
+                os.chmod(path, PRIVATE_FILE_MODE)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+@contextlib.contextmanager
+def _export_log(path: Path, account: str, *, dry_run: bool) -> Iterator[logging.Logger]:
+    with open(path, "a", encoding="utf-8", errors="backslashreplace", opener=_open_export_log) as stream:
+        handler = logging.StreamHandler(stream)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+        root = logging.getLogger()
+        # Run markers belong in the file even when the terminal only shows warnings.
+        run_log = logging.Logger(logger.name, level=logging.INFO)
+        run_log.addHandler(handler)
+        root.addHandler(handler)
+        try:
+            run_log.info("Export started: account=%s dry_run=%s", account, dry_run)
+            yield run_log
+        except Exception:
+            run_log.exception("Export failed: account=%s", account)
+            raise
+        finally:
+            root.removeHandler(handler)
+            handler.close()
+
+
 async def _run_export(
     account,
     config_override,
@@ -798,82 +844,88 @@ async def _run_export(
     # cooldown of up to twenty-four hours.
     min_free_bytes = common.account_manager().load_min_free_space()
 
-    exporter = None
-    stats = None
-    # Both resources are entered inside the stack: opening the state database
-    # creates a lock file, and a failure between that and the connect used to
-    # leave the lock and the socket behind. The stack also unwinds them in
-    # reverse order -- the takeout session is released by TgApi.disconnect
-    # before the database is closed.
-    resources = contextlib.AsyncExitStack()
-    try:
-        state = await resources.enter_async_context(ExportState(state_path))
-        api, _ = await resources.enter_async_context(common.connected_api(account))
-
-        takeout_active = await _takeout_for_run(
-            api, cfg, require_takeout=require_takeout, no_takeout=no_takeout
-        )
-
-        renderer = HtmlRenderer(output_dir=output_base, config=cfg.output)
-        renderer.setup()
-
-        downloader = _build_downloader(api, state, cfg, output_base, min_free_bytes)
-        # The downloader keeps a read-only connection per sibling database for
-        # the whole export; the stack closes them together with the rest.
-        resources.push_async_callback(_close_downloader, downloader)
-
-        chats = await fetch_catalog(api, include_left=(cfg.left_channels_action != "skip"))
-
-        exporter = Exporter(
-            api=api,
-            state=state,
-            config=cfg,
-            renderer=renderer,
-            downloader=downloader,
-            account=account,
-            quiet=quiet,
-        )
-        stats = await exporter.run(dry_run=dry_run, verify=verify, chat_list=chats, rerender=rerender)
-
-        await _report_export_result(
-            exporter,
-            stats,
-            chats,
-            cfg,
-            state,
-            renderer,
-            output_base,
-            dry_run=dry_run,
-            takeout_active=takeout_active,
-        )
-
-    except asyncio.CancelledError:
-        common.diag("\nForce shutdown — saving state...", essential=True)
-        # Cancellation ends here: the command answers it with an exit code, so
-        # the task must not keep a pending request that would turn the ordinary
-        # return below into a cancellation for anything awaiting this one.
-        forget_cancellation()
-    finally:
-        # Releasing must not raise over the outcome of the export itself, and a
-        # second Ctrl+C lands here as CancelledError. Silence, though, used to
-        # hide a database that did not close: the user read "Export complete"
-        # and exit code 0 over a failed WAL flush.
+    with contextlib.ExitStack() as logs:
+        exporter = None
+        stats = None
+        run_log = None
+        # Both resources are entered inside the stack: opening the state database
+        # creates a lock file, and a failure between that and the connect used to
+        # leave the lock and the socket behind. The stack also unwinds them in
+        # reverse order -- the takeout session is released by TgApi.disconnect
+        # before the database is closed.
+        resources = contextlib.AsyncExitStack()
         try:
-            await resources.aclose()
-        except (Exception, asyncio.CancelledError) as e:
-            logger.warning("resources of the export were not released cleanly: %s", e)
-            # Into the outcome, not only into the log: an unreleased resource
-            # means the database did not flush, and the run must not report
-            # success over records it failed to write.
-            if stats is not None:
-                stats.errors.append(f"resources of the export were not released cleanly: {e}")
+            state = await resources.enter_async_context(ExportState(state_path))
+            run_log = logs.enter_context(_export_log(output_base / "export.log", account, dry_run=dry_run))
+            api, _ = await resources.enter_async_context(common.connected_api(account))
 
-    # An export that logged errors did not do what it was asked to do, so it must
-    # not report success; a signal outranks that and maps to 128 + signum.
-    return export_exit_code(
-        signum=exporter.shutdown_signal if exporter else None,
-        error_count=len(stats.errors) if stats else 0,
-    )
+            takeout_active = await _takeout_for_run(
+                api, cfg, require_takeout=require_takeout, no_takeout=no_takeout
+            )
+
+            renderer = HtmlRenderer(output_dir=output_base, config=cfg.output)
+            renderer.setup()
+
+            downloader = _build_downloader(api, state, cfg, output_base, min_free_bytes)
+            # The downloader keeps a read-only connection per sibling database for
+            # the whole export; the stack closes them together with the rest.
+            resources.push_async_callback(_close_downloader, downloader)
+
+            chats = await fetch_catalog(api, include_left=(cfg.left_channels_action != "skip"))
+
+            exporter = Exporter(
+                api=api,
+                state=state,
+                config=cfg,
+                renderer=renderer,
+                downloader=downloader,
+                account=account,
+                quiet=quiet,
+            )
+            stats = await exporter.run(dry_run=dry_run, verify=verify, chat_list=chats, rerender=rerender)
+
+            await _report_export_result(
+                exporter,
+                stats,
+                chats,
+                cfg,
+                state,
+                renderer,
+                output_base,
+                dry_run=dry_run,
+                takeout_active=takeout_active,
+            )
+
+        except asyncio.CancelledError:
+            common.diag("\nForce shutdown — saving state...", essential=True)
+            # Cancellation ends here: the command answers it with an exit code, so
+            # the task must not keep a pending request that would turn the ordinary
+            # return below into a cancellation for anything awaiting this one.
+            forget_cancellation()
+            if run_log is not None:
+                run_log.info("Export cancellation requested: account=%s", account)
+        finally:
+            await _close_export_resources(resources, stats)
+
+        # An export that logged errors did not do what it was asked to do, so it must
+        # not report success; a signal outranks that and maps to 128 + signum.
+        exit_code = export_exit_code(
+            signum=exporter.shutdown_signal if exporter else None,
+            error_count=len(stats.errors) if stats else 0,
+        )
+        if run_log is not None:
+            run_log.info("Export finished: account=%s exit_code=%s", account, exit_code)
+        return exit_code
+
+
+async def _close_export_resources(resources: contextlib.AsyncExitStack, stats: ExportStats | None) -> None:
+    try:
+        await resources.aclose()
+    except (Exception, asyncio.CancelledError) as e:
+        logger.warning("resources of the export were not released cleanly: %s", e)
+        # A failed WAL flush must affect the result without masking the original exception.
+        if stats is not None:
+            stats.errors.append(f"resources of the export were not released cleanly: {e}")
 
 
 async def _takeout_for_run(api, cfg, *, require_takeout: bool, no_takeout: bool) -> bool:

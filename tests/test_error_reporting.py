@@ -5,10 +5,15 @@
 и превращалось в строку списка, минуя logging.
 """
 
+import asyncio
+import contextlib
 import logging
+import signal
+import stat
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from click.testing import CliRunner
 from conftest import make_chat
 
 from tg_export.cli import common as cli_common
@@ -51,6 +56,67 @@ async def test_a_media_failure_reaches_the_log_with_its_context(tmp_path, caplog
     assert "42" in text and "555" in text, f"нет идентификаторов чата и сообщения: {text}"
     assert records[0].exc_info is not None, "трассировка не сохранена"
     assert stats.errors and "OSError" in stats.errors[0], f"тип ошибки потерян: {stats.errors}"
+
+
+def test_run_appends_media_tracebacks_and_shutdown_status_to_its_log(tmp_path, monkeypatch, caplog):
+    from tg_export.cli import export as cli_export
+    from tg_export.cli import main
+    from tg_export.config import Config
+    from tg_export.errors import EXIT_FAILURE, EXIT_SIGINT
+
+    cfg = Config()
+    log_path = tmp_path / "export.log"
+    monkeypatch.setattr(cli_common, "resolve_output", lambda *_: ("demo", cfg, tmp_path))
+    monkeypatch.setattr(cli_common, "account_manager", MagicMock())
+    monkeypatch.setattr(cli_export, "_takeout_for_run", AsyncMock(return_value=False))
+    monkeypatch.setattr(cli_export, "_report_export_result", AsyncMock())
+    monkeypatch.setattr("tg_export.catalog.fetch_catalog", AsyncMock(return_value=[]))
+    monkeypatch.setattr("tg_export.html.renderer.HtmlRenderer.setup", MagicMock())
+    downloader = MagicMock()
+    downloader.download = AsyncMock(side_effect=FileNotFoundError("staged photo"))
+    monkeypatch.setattr(cli_export, "_build_downloader", lambda *_: downloader)
+    monkeypatch.setattr(cli_export, "_close_downloader", AsyncMock())
+
+    @contextlib.asynccontextmanager
+    async def connected_api(_account):
+        yield MagicMock(), "demo"
+
+    async def export_media(exporter, **_kwargs):
+        msg = MagicMock(id=42, media=MagicMock())
+        stats = ExportStats()
+        await exporter._process_media(msg, MagicMock(), tmp_path, stats, chat_id=555)
+        return stats
+
+    async def interrupt_export(exporter, **_kwargs):
+        exporter._shutdown_signal = signal.SIGINT
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(cli_common, "connected_api", connected_api)
+    runner = CliRunner()
+    terminal_handlers = logging.getLogger().handlers.copy()
+    monkeypatch.setattr(Exporter, "run", export_media)
+
+    with caplog.at_level(logging.WARNING):
+        first = runner.invoke(main, ["run", "--account", "demo"])
+    assert first.exit_code == EXIT_FAILURE, first.exception
+    initial_log = log_path.read_text(encoding="utf-8")
+    assert stat.S_IMODE(log_path.stat().st_mode) == 0o600
+    assert "Export started: account=demo" in initial_log
+    assert "Media error: chat_id=555 msg_id=42" in initial_log
+    assert "Traceback (most recent call last):" in initial_log
+    assert "FileNotFoundError: staged photo" in initial_log
+    assert "Export finished: account=demo exit_code=1" in initial_log
+    assert "Media error: chat_id=555 msg_id=42" in caplog.text
+    assert logging.getLogger().handlers == terminal_handlers
+
+    monkeypatch.setattr(Exporter, "run", interrupt_export)
+    second = runner.invoke(main, ["run", "--account", "demo"])
+    assert second.exit_code == EXIT_SIGINT, second.exception
+    interrupted_log = log_path.read_text(encoding="utf-8")
+    assert interrupted_log.startswith(initial_log)
+    assert "Export cancellation requested: account=demo" in interrupted_log
+    assert "Export finished: account=demo exit_code=130" in interrupted_log
+    assert logging.getLogger().handlers == terminal_handlers
 
 
 def test_the_error_line_names_the_exception_type():
