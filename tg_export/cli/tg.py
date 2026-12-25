@@ -1,4 +1,4 @@
-"""``tg`` group: direct API calls -- info, messages, send, edit, scheduled, delete, download, archive.
+"""``tg`` group: direct API calls -- info, messages, click, send, edit, scheduled, delete, download, archive.
 
 These commands talk to Telegram outside an export: they read a chat, send a
 file, fetch one message. Nothing here writes to the state database.
@@ -11,12 +11,15 @@ import contextlib
 import hashlib
 import json
 import logging
+import re
 import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, NamedTuple
 
 import click
+from telethon.tl.functions.messages import GetBotCallbackAnswerRequest
+from telethon.tl.types import ReplyInlineMarkup, User
 
 from tg_export import markup
 from tg_export.cli import common
@@ -27,13 +30,15 @@ from tg_export.cli.common import (
 )
 from tg_export.cli.schedule_param import SCHEDULE_TIME
 from tg_export.console import confirm
-from tg_export.converter import reply_mark, reply_target, text_links
+from tg_export.converter import inline_button_kind, reply_mark, reply_target, text_links
 from tg_export.errors import (
     EXIT_FAILURE,
     EXIT_OK,
     ChatResolveError,
+    TgExportError,
 )
 from tg_export.format import display_name, format_moment, strip_control_chars
+from tg_export.models import InlineButtonType
 from tg_export.privacy import ensure_private_dir, write_private_text
 from tg_export.schedule import (
     FORMATS_HELP,
@@ -149,7 +154,9 @@ async def _tg_messages(chat_id, account, limit, truncate=DEFAULT_MESSAGE_TEXT_LE
         collected = []
         async for msg in api.client.iter_messages(entity, limit=limit):  # pyright: ignore[reportArgumentType]
             if as_json:
-                collected.append(_listing_record(msg, truncate))
+                record = _listing_record(msg, truncate)
+                record["inline_buttons"] = _inline_button_records(entity, msg)
+                collected.append(record)
             else:
                 # Telegram controls both, and a terminal executes escape
                 # sequences it is handed: the same rule already applied to
@@ -161,6 +168,118 @@ async def _tg_messages(chat_id, account, limit, truncate=DEFAULT_MESSAGE_TEXT_LE
                 click.echo(f"{head}  {strip_control_chars(sender)}: {strip_control_chars(text)}")
         if as_json:
             click.echo(json.dumps(collected, ensure_ascii=False, indent=2))
+
+
+def _inline_rows(msg: Any) -> list[Any]:
+    markup = getattr(msg, "reply_markup", None)
+    return markup.rows if isinstance(markup, ReplyInlineMarkup) else []
+
+
+def _is_direct_bot_message(entity, msg) -> bool:
+    return (
+        isinstance(entity, User)
+        and bool(entity.bot)
+        and entity.id == getattr(msg, "chat_id", None) == getattr(msg, "sender_id", None)
+        and not getattr(msg, "out", False)
+        and getattr(msg, "via_bot_id", None) is None
+        and getattr(msg, "fwd_from", None) is None
+    )
+
+
+def _callback_data(button_type: InlineButtonType, kind: Any) -> bytes | None:
+    if button_type != InlineButtonType.callback or getattr(kind, "requires_password", False):
+        return None
+    data = getattr(kind, "data", None)
+    return data if isinstance(data, bytes) and 1 <= len(data) <= 64 else None
+
+
+def _callback_fingerprint(bot_id: int, msg_id: int, row: int, column: int, text: str, data: bytes) -> str:
+    fields = [bot_id, msg_id, row, column, text, data.hex()]
+    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def _inline_button_records(entity, msg) -> list[list[dict[str, Any]]]:
+    selectable = _is_direct_bot_message(entity, msg)
+    rows = []
+    for row_index, row in enumerate(_inline_rows(msg), 1):
+        buttons = []
+        for column, button in enumerate(row.buttons, 1):
+            button_type, kind = inline_button_kind(button)
+            text = button.text or ""
+            record: dict[str, Any] = {"row": row_index, "column": column, "text": text, "type": button_type}
+            if selectable and (data := _callback_data(button_type, kind)) is not None:
+                record["fingerprint"] = _callback_fingerprint(
+                    entity.id, msg.id, row_index, column, text, data
+                )
+            buttons.append(record)
+        rows.append(buttons)
+    return rows
+
+
+@tg.command("click")
+@click.argument("bot", type=CHAT_REF)
+@click.argument("message_id", type=click.IntRange(min=1, max=2**31 - 1))
+@click.option("--row", type=click.IntRange(min=1), required=True, help="Button row from tg messages --json")
+@click.option(
+    "--column", type=click.IntRange(min=1), required=True, help="Button column from tg messages --json"
+)
+@click.option("--fingerprint", required=True, help="Button fingerprint from tg messages --json")
+@click.option("--account", default=None, help=common.ACCOUNT_HELP)
+def tg_click(bot, message_id: int, row: int, column: int, fingerprint: str, account) -> None:
+    """Press one current callback button in a direct bot chat and print the JSON answer."""
+    if not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
+        raise click.BadParameter(
+            "expected a SHA-256 fingerprint from tg messages --json", param_hint="--fingerprint"
+        )
+    asyncio.run(_tg_click(bot, message_id, row, column, fingerprint, account))
+
+
+async def _tg_click(bot, message_id: int, row: int, column: int, fingerprint: str, account) -> None:
+    from tg_export.api import one_message
+
+    async with common.connected_api(account, no_retries=True) as (api, _):
+        entity = await resolve_chat(api.client, bot)
+        if not isinstance(entity, User) or not entity.bot:
+            raise TgExportError("The target must be a Telegram bot in a direct chat.")
+        peer = await api.client.get_input_entity(entity)
+        msg = one_message(await api.client.get_messages(peer, ids=message_id))
+        if getattr(msg, "id", None) != message_id or not _is_direct_bot_message(entity, msg):
+            raise TgExportError(
+                f"Message {message_id} was not found as an incoming message from bot {entity.id}."
+            )
+        rows = _inline_rows(msg)
+        if row > len(rows) or column > len(rows[row - 1].buttons):
+            raise TgExportError(
+                f"Button {row}:{column} is absent. Read the message again with tg messages --json."
+            )
+
+        button = rows[row - 1].buttons[column - 1]
+        data = _callback_data(*inline_button_kind(button))
+        if (
+            data is None
+            or _callback_fingerprint(entity.id, message_id, row, column, button.text or "", data)
+            != fingerprint
+        ):
+            raise TgExportError(
+                f"Button {row}:{column} changed or is not supported. Read it again with tg messages --json."
+            )
+
+        request = GetBotCallbackAnswerRequest(peer=peer, msg_id=message_id, data=data)
+        try:
+            answer = await api.client(request)
+        except Exception as exc:
+            raise TgExportError(
+                f"No confirmed callback answer for bot {entity.id}, message {message_id}, "
+                f"button {row}:{column} ({type(exc).__name__}). Check the bot chat before trying again."
+            ) from exc
+        logger.debug(
+            "Telegram callback answered: bot_id=%s msg_id=%s row=%s column=%s",
+            entity.id,
+            message_id,
+            row,
+            column,
+        )
+        click.echo(json.dumps({"message": answer.message, "alert": bool(answer.alert), "url": answer.url}))
 
 
 def _entity_name(entity) -> str:

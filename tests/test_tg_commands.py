@@ -1401,3 +1401,190 @@ class TestUploadOnceAndCheckBeforeSend:
         err = capsys.readouterr().err
         assert "boom" in err
         assert "Delivered to 0/2" in err
+
+
+@pytest.fixture
+def callback_chat(monkeypatch):
+    from telethon.tl import types
+    from telethon.tl.types.messages import BotCallbackAnswer
+
+    def button(data=b"\xff\x00", text="Continue", requires_password=None):
+        if hasattr(types, "InlineButtonTypeCallback"):
+            return types.KeyboardInlineButton(text, types.InlineButtonTypeCallback(data, requires_password))
+        return vars(types)["KeyboardButtonCallback"](text, data, requires_password)
+
+    row_type = vars(types).get("KeyboardInlineButtonRow", types.KeyboardButtonRow)
+    bot = types.User(id=17, bot=True, first_name="Example")
+    peer = types.InputPeerUser(17, 100)
+    markup = types.ReplyInlineMarkup([row_type(buttons=[button(), button(requires_password=True)])])
+    msg = SimpleNamespace(id=42, reply_markup=markup, chat_id=17, sender_id=17)
+
+    async def iter_messages(*args, **kwargs):
+        yield msg
+
+    client = AsyncMock(return_value=BotCallbackAnswer(cache_time=0, message="Accepted", alert=True))
+    client.get_entity.return_value = bot
+    client.get_input_entity.return_value = peer
+    client.get_messages.return_value = [msg]
+    client.iter_messages = iter_messages
+    connection_options = []
+
+    @contextlib.asynccontextmanager
+    async def connected_api(account, **kwargs):
+        connection_options.append((account, kwargs))
+        yield SimpleNamespace(client=client), account
+
+    monkeypatch.setattr(cli_common, "connected_api", connected_api)
+    return SimpleNamespace(
+        client=client, bot=bot, peer=peer, msg=msg, button=button, options=connection_options
+    )
+
+
+def _read_callback_button(runner):
+    import json
+
+    result = runner.invoke(cli_tg.tg, ["messages", "@examplebot", "--json", "--account", "test"])
+    assert result.exit_code == 0, result.exception
+    message = json.loads(result.stdout)[0]
+    assert message["id"] == 42
+    button, password_button = message["inline_buttons"][0]
+    assert "fingerprint" not in password_button
+    assert (button["row"], button["column"], button["type"], button["text"]) == (1, 1, "callback", "Continue")
+    assert set(button) == {"row", "column", "type", "text", "fingerprint"}
+    return button
+
+
+def _invoke_click(runner, fingerprint):
+    return runner.invoke(
+        cli_tg.tg,
+        [
+            "click",
+            "@examplebot",
+            "42",
+            "--row",
+            "1",
+            "--column",
+            "1",
+            "--fingerprint",
+            fingerprint,
+            "--account",
+            "test",
+        ],
+    )
+
+
+def test_callback_uses_the_current_binary_button_data_once(callback_chat):
+    import json
+
+    from click.testing import CliRunner
+    from telethon.tl.functions.messages import GetBotCallbackAnswerRequest
+
+    runner = CliRunner()
+    button = _read_callback_button(runner)
+    result = _invoke_click(runner, button["fingerprint"])
+
+    assert result.exit_code == 0, result.exception
+    assert json.loads(result.stdout) == {"message": "Accepted", "alert": True, "url": None}
+    assert callback_chat.options == [("test", {}), ("test", {"no_retries": True})]
+    callback_chat.client.get_messages.assert_awaited_once_with(callback_chat.peer, ids=42)
+    callback_chat.client.assert_awaited_once()
+    request = callback_chat.client.await_args.args[0]
+    assert isinstance(request, GetBotCallbackAnswerRequest)
+    assert (request.msg_id, request.peer, request.data) == (42, callback_chat.peer, b"\xff\x00")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "payload",
+        "label",
+        "password",
+        "markup",
+        "id",
+        "missing",
+        "sender",
+        "chat",
+        "non-bot",
+        "via-bot",
+        "forward",
+        "outgoing",
+    ],
+)
+def test_callback_refuses_a_changed_button_or_target(callback_chat, change):
+    from click.testing import CliRunner
+
+    runner = CliRunner()
+    button = _read_callback_button(runner)
+    msg = callback_chat.msg
+    if change == "payload":
+        msg.reply_markup.rows[0].buttons[0] = callback_chat.button(data=b"changed")
+    elif change == "label":
+        msg.reply_markup.rows[0].buttons[0] = callback_chat.button(text="Different action")
+    elif change == "password":
+        msg.reply_markup.rows[0].buttons[0] = callback_chat.button(requires_password=True)
+    elif change == "markup":
+        msg.reply_markup = None
+    elif change == "id":
+        msg.id = 43
+    elif change == "missing":
+        callback_chat.client.get_messages.return_value = []
+    elif change == "sender":
+        msg.sender_id = 18
+    elif change == "chat":
+        msg.chat_id = 18
+    elif change == "non-bot":
+        callback_chat.bot.bot = False
+    elif change == "via-bot":
+        msg.via_bot_id = 18
+    elif change == "forward":
+        msg.fwd_from = object()
+    elif change == "outgoing":
+        msg.out = True
+
+    result = _invoke_click(runner, button["fingerprint"])
+
+    from tg_export.errors import TgExportError
+
+    assert isinstance(result.exception, TgExportError)
+    callback_chat.client.assert_not_awaited()
+
+
+def test_callback_timeout_does_not_repeat_the_request(callback_chat):
+    from click.testing import CliRunner
+
+    runner = CliRunner()
+    button = _read_callback_button(runner)
+    callback_chat.client.side_effect = TimeoutError()
+
+    result = _invoke_click(runner, button["fingerprint"])
+
+    assert result.exit_code != 0
+    assert "Check the bot chat before trying again" in str(result.exception)
+    callback_chat.client.assert_awaited_once()
+
+
+def test_callback_rejects_bad_fingerprint_before_connecting(callback_chat):
+    from click.testing import CliRunner
+
+    result = _invoke_click(CliRunner(), "invalid")
+
+    assert result.exit_code == 2
+    assert callback_chat.options == []
+
+
+def test_callback_connection_disables_telethon_retries(tmp_path, monkeypatch):
+    from tg_export.api import TgApi
+
+    client_factory = MagicMock()
+    client_factory.return_value.disconnect = AsyncMock()
+    monkeypatch.setattr("tg_export.api.TelegramClient", client_factory)
+    api = TgApi(tmp_path / "test.session", 1, "hash", no_retries=True)
+    try:
+        assert client_factory.call_args.kwargs == {
+            "request_retries": 0,
+            "flood_sleep_threshold": 0,
+            "auto_reconnect": False,
+            "raise_last_call_error": True,
+        }
+    finally:
+        asyncio.run(api.disconnect())

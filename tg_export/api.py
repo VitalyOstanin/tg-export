@@ -75,9 +75,20 @@ class TgApi:
     """
 
     def __init__(
-        self, session_path: str | Path, api_id: int, api_hash: str, proxy: ProxyTuple | None = None
+        self,
+        session_path: str | Path,
+        api_id: int,
+        api_hash: str,
+        proxy: ProxyTuple | None = None,
+        *,
+        no_retries: bool = False,
     ) -> None:
         kwargs = telethon_proxy_kwargs(proxy)
+        if no_retries:
+            # Callback requests can have side effects even when no answer arrives.
+            kwargs.update(
+                request_retries=0, flood_sleep_threshold=0, auto_reconnect=False, raise_last_call_error=True
+            )
         # The state-database lock covers an output directory, not an account,
         # so it never stopped two processes from using one session file --
         # `tg send` next to a running export, or a second export with a

@@ -154,6 +154,8 @@ tg-export tg messages 123456789 -n 5 --truncate 1000
 tg-export tg messages 123456789 -n 5 --no-truncate
 ```
 
+`tg messages --json` показывает строки inline-клавиатуры в поле `inline_buttons`. Callback-кнопку в личном чате с ботом можно нажать командой `tg click`. [Параметры и пример вызова](docs/cli.md#tg-click).
+
 ### 5. Настройка правил экспорта
 
 Сгенерировать шаблон конфига:

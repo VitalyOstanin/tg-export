@@ -135,7 +135,7 @@ STATE_DB_NAME = ".tg-export-state.db"
 
 
 @contextlib.asynccontextmanager
-async def connected_api(account_name) -> AsyncIterator[tuple[Any, str]]:
+async def connected_api(account_name, *, no_retries: bool = False) -> AsyncIterator[tuple[Any, str]]:
     """Connect to Telegram for one account; yield ``(api, account)``.
 
     Every command needs the same prologue -- resolve the account, load the
@@ -149,7 +149,8 @@ async def connected_api(account_name) -> AsyncIterator[tuple[Any, str]]:
     account = mgr.resolve_account(account_name)
     api_id, api_hash = mgr.load_credentials()
     proxy = mgr.load_proxy()
-    api = TgApi(mgr.session_path(account), api_id, api_hash, proxy=proxy)
+    options = {"no_retries": True} if no_retries else {}
+    api = TgApi(mgr.session_path(account), api_id, api_hash, proxy=proxy, **options)
     async with api:
         yield api, account
 

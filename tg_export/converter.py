@@ -607,16 +607,17 @@ def _convert_inline_buttons(tl_msg: Any) -> list[list[InlineButton]] | None:
         return None
     rows = []
     for row in tl_msg.reply_markup.rows:
-        rows.append(
-            [
+        buttons = []
+        for button in row.buttons:
+            button_type, kind = inline_button_kind(button)
+            buttons.append(
                 InlineButton(
-                    type=_classify_button(kind := _button_kind(btn)),
-                    text=btn.text or "",
+                    type=button_type,
+                    text=button.text or "",
                     data=_to_str(getattr(kind, "url", None) or getattr(kind, "data", None)),
                 )
-                for btn in row.buttons
-            ]
-        )
+            )
+        rows.append(buttons)
     return rows
 
 
@@ -730,8 +731,10 @@ def _button_kind(btn: Any) -> Any:
     return btn
 
 
-def _classify_button(kind: Any) -> InlineButtonType:
-    return _BUTTON_TYPES.get(kind.__class__.__name__, InlineButtonType.default)
+def inline_button_kind(button: Any) -> tuple[InlineButtonType, Any]:
+    """Return the button type and its payload holder across Telethon layers."""
+    kind = _button_kind(button)
+    return _BUTTON_TYPES.get(kind.__class__.__name__, InlineButtonType.default), kind
 
 
 # ---------------------------------------------------------------------------
